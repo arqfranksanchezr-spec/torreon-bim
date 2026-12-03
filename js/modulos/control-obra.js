@@ -5,6 +5,7 @@ import { obra } from "../backend.js";
 import { COLORES, claveColor } from "../obra/modelo.js";
 import * as seguimiento from "../obra/seguimiento.js";
 import * as anexos from "../obra/anexos.js";
+import * as liberaciones from "../obra/liberaciones.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fecha = (iso) => iso ? new Date(iso).toLocaleString("es-CO", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
@@ -33,6 +34,8 @@ export async function mostrar(el) {
     <p class="tenue o-ayuda">Las revisiones se registran desde el visor 3D: abre el modelo, selecciona los elementos y usa el panel Control de Obra.</p>
     <section id="o-tarjetas" class="tarjetas"></section>
     <div id="f-avisos"></div>
+    <h3>Liberaciones</h3>
+    <section id="o-liberaciones"></section>
     <h3>Seguimiento</h3>
     <section id="o-seguimiento"></section>
     <h3>Avance por nivel</h3>
@@ -61,6 +64,7 @@ export async function mostrar(el) {
   raiz.querySelector("#o-nivel").onchange = (e) => { filtros.nivel = e.target.value; pintarTabla(); };
   raiz.querySelector("#o-csv").onclick = exportarCsv;
   await recargar();
+  liberaciones.montar(raiz.querySelector("#o-liberaciones"), datos.revisiones, aviso);
   seguimiento.montar(raiz.querySelector("#o-seguimiento"), datos.revisiones, aviso);
 }
 
@@ -77,6 +81,7 @@ async function recargar() {
   pintarTarjetas();
   pintarNiveles();
   pintarTabla();
+  liberaciones.actualizarRevisiones(datos.revisiones);
 }
 
 function aviso(texto, tipo = "info") {
