@@ -23,3 +23,4 @@ export async function backend(accion, datos = {}, funcion = "flujos") {
 }
 
 export const obra = (accion, datos) => backend(accion, datos, "obra");
+export const liberaciones = (accion, datos) => backend(accion, datos, "liberaciones");
