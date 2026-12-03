@@ -196,3 +196,14 @@ h3 { font-size: 14px; margin: 18px 0 8px; }
 .e-boton.vacio { color: var(--gris); }
 .e-pop { position: absolute; z-index: 20; top: 100%; left: 0; background: #fff; border: 1px solid var(--borde); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.15); padding: 8px; max-height: 260px; overflow: auto; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
 .e-pop label { font-size: 12px; white-space: nowrap; display: flex; gap: 6px; align-items: center; }
+
+/* Liberaciones de Control de Obra */
+.lib-cab { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+.lib-firmar { margin-bottom: 8px; }
+.lib-revs { max-height: 280px; overflow-y: auto; border: 1px solid var(--borde); border-radius: 4px; margin-bottom: 10px; }
+.caja label.lib-rev { flex-direction: row; align-items: flex-start; gap: 8px; padding: 7px 10px; margin: 0; border-bottom: 1px solid #f0f2f4; color: var(--texto); cursor: pointer; font-size: 13px; }
+.caja label.lib-rev:hover { background: #f3f7fb; }
+.caja select { font: inherit; padding: 5px; }
+.firma-lienzo { width: 100%; aspect-ratio: 3 / 1; border: 1px dashed #9aa6b4; border-radius: 4px; background: #fff; touch-action: none; cursor: crosshair; display: block; }
+.firma-pie { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
+.resultados small { text-align: right; }
