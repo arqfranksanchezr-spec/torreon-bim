@@ -1,19 +1,8 @@
 // Función "la" de Supabase (Deno): estado comercial y de entrega de cada apartamento.
 // Igual que las demás, valida cada petición contra Trimble con el token del usuario.
 
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { type Accion, base64ABytes, carpetaRaiz, type Ctx, db, ErrorCliente, servir, subirArchivo } from "../_shared/comun.ts";
 
-const db = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-);
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-};
-const HOST_VALIDO = /^https:\/\/app\d*\.connect\.trimble\.com\/tc\/api\/2\.0$/;
 const CARPETA_FOTOS = Deno.env.get("CARPETA_FOTOS_LA") ?? "L.A. - Fotos";
 const MAX_FOTOS = 8;
 
@@ -24,74 +13,10 @@ const NOMBRES: Record<string, string> = {
   liberada: "Liberado por Calidad", entregada: "Entregado",
 };
 
-type Usuario = { email: string; nombre: string };
-type Ctx = { token: string; host: string; projectId: string; yo: Usuario };
 type Estado = { si: boolean | null; fecha: string | null };
 type Estados = Record<string, Estado>;
 
-class ErrorCliente extends Error {
-  constructor(msg: string, public status = 400) { super(msg); }
-}
-const json = (cuerpo: unknown, status = 200) =>
-  new Response(JSON.stringify(cuerpo), { status, headers: { ...CORS, "Content-Type": "application/json" } });
-
-async function tc(c: Pick<Ctx, "token" | "host">, ruta: string, init: RequestInit = {}) {
-  const r = await fetch(`${c.host}${ruta}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${c.token}`, ...(init.headers ?? {}) },
-  });
-  if (r.status === 401) throw new ErrorCliente("La sesión de Trimble venció. Recarga la extensión.", 401);
-  if (!r.ok) throw new ErrorCliente(`Trimble respondió ${r.status} en ${ruta}`, 502);
-  const texto = await r.text();
-  return texto ? JSON.parse(texto) : {};
-}
-
-// ---------------------------------------------------------------- fotos en Trimble Connect (igual que en obra)
-
-async function carpetaFotos(c: Ctx): Promise<string> {
-  const { rootId } = await tc(c, `/projects/${c.projectId}`);
-  const items: { id: string; name: string; type: string }[] = await tc(c, `/folders/${rootId}/items`);
-  const existente = items.find((i) => i.type === "FOLDER" && i.name === CARPETA_FOTOS);
-  if (existente) return existente.id;
-  const nueva = await tc(c, `/folders`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: CARPETA_FOTOS, parentId: rootId }),
-  });
-  return nueva.id;
-}
-
-async function subirArchivo(c: Ctx, carpetaId: string, nombre: string, bytes: Uint8Array, tipo: string) {
-  try {
-    const form = new FormData();
-    form.append("file", new Blob([bytes], { type: tipo }), nombre);
-    const r = await tc(c, `/files?parentId=${encodeURIComponent(carpetaId)}`, { method: "POST", body: form });
-    const archivo = Array.isArray(r) ? r[0] : r;
-    if (archivo?.id) return archivo.id as string;
-  } catch (e) {
-    if (e instanceof ErrorCliente && e.status === 401) throw e;
-  }
-  const inicio = await tc(c, `/files/fs/initiate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: nombre, parentId: carpetaId, parentType: "FOLDER" }),
-  });
-  const put = await fetch(inicio.uploadURL ?? inicio.uploadUrl, { method: "PUT", body: bytes });
-  if (!put.ok) throw new Error(`La carga de ${nombre} falló (${put.status})`);
-  const fin = await tc(c, `/files/fs/commit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uploadId: inicio.uploadId }),
-  });
-  return fin.id as string;
-}
-
-function base64ABytes(b64: string) {
-  const bin = atob(b64.replace(/^data:[^;]+;base64,/, ""));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
+const carpetaFotos = (c: Ctx) => carpetaRaiz(c, CARPETA_FOTOS);
 
 const hoy = () => new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
 const limpio = (s: unknown) => String(s ?? "").trim();
@@ -314,72 +239,19 @@ async function chequeos(c: Ctx, b: { unidadId: string }) {
 
 // ---------------------------------------------------------------- entrada
 
-const ACCIONES: Record<string, (c: Ctx, b: any) => Promise<unknown>> = {
+const ACCIONES: Record<string, Accion> = {
   resumen, historial, guardar_estado: guardarEstado, vincular_modelo: vincularModelo, importar,
   vincular_objeto: vincularObjeto, guardar_chequeo: guardarChequeo, chequeos,
 };
 
-// ---------------------------------------------------------------- permisos desde Trimble Connect
-// Pueden modificar L.A.: los administradores del proyecto y los miembros del grupo de Trimble Connect
-// llamado GRUPO_EDITORES (se crea en la página Team del proyecto). Si el grupo no existe en un proyecto,
-// cualquier miembro puede modificar, como antes. El nombre se puede cambiar con el secreto GRUPO_LA.
-const GRUPO_EDITORES = Deno.env.get("GRUPO_LA") ?? "L.A. Editores";
-const ACCIONES_ESCRITURA = new Set(["guardar_estado", "vincular_modelo", "importar", "vincular_objeto", "guardar_chequeo"]);
-const normalizar = (t: unknown) =>
-  String(t ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
-const lista = (r: any): any[] => (Array.isArray(r) ? r : r?.items ?? r?.data ?? []);
-
-type InfoPermisos = { puedeEditar: boolean; admin: boolean; grupo: string; grupoExiste: boolean; enGrupo: boolean };
-
-async function permisos(base: Pick<Ctx, "token" | "host">, projectId: string, me: { id?: string; email?: string }): Promise<InfoPermisos> {
-  const info: InfoPermisos = { puedeEditar: false, admin: false, grupo: GRUPO_EDITORES, grupoExiste: false, enGrupo: false };
-  if (me.id) {
-    try {
-      const u = await tc(base, `/projects/${projectId}/users/${me.id}`);
-      info.admin = /admin/i.test(String(u.role ?? u.projectRole ?? ""));
-    } catch (_) { /* si no se puede leer el rol, decide el grupo */ }
-  }
-  if (info.admin) { info.puedeEditar = true; return info; }
-  const grupo = lista(await tc(base, `/groups?projectId=${encodeURIComponent(projectId)}`))
-    .find((g) => normalizar(g.name) === normalizar(GRUPO_EDITORES));
-  if (grupo) {
-    info.grupoExiste = true;
-    const email = normalizar(me.email);
-    info.enGrupo = lista(await tc(base, `/groups/${grupo.id}/users`)).some((m) =>
-      (me.id && (m.id === me.id || m.userId === me.id || m.tiduuid === me.id)) || (email && normalizar(m.email) === email));
-  }
-  info.puedeEditar = info.admin || !info.grupoExiste || info.enGrupo;
-  return info;
-}
-
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  if (req.method !== "POST") return json({ error: "Método no permitido" }, 405);
-  try {
-    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const cuerpo = await req.json();
-    const { accion, projectId, host } = cuerpo ?? {};
-    if (!token) throw new ErrorCliente("Falta el token de Trimble", 401);
-    if (!projectId || typeof projectId !== "string") throw new ErrorCliente("Falta el proyecto");
-    if (!HOST_VALIDO.test(host ?? "")) throw new ErrorCliente("Región de Trimble no válida");
-    const fn = ACCIONES[accion];
-    if (!fn && accion !== "permisos") throw new ErrorCliente(`Acción desconocida: ${accion}`);
-
-    const base = { token, host };
-    const [me] = await Promise.all([tc(base, "/users/me"), tc(base, `/projects/${projectId}`)]);
-    const yo: Usuario = { email: me.email, nombre: `${me.firstName ?? ""} ${me.lastName ?? ""}`.trim() || me.email };
-    if (accion === "permisos") return json(await permisos(base, projectId, me));
-    if (ACCIONES_ESCRITURA.has(accion)) {
-      const p = await permisos(base, projectId, me);
-      if (!p.puedeEditar) {
-        throw new ErrorCliente(`No tienes permiso para modificar L.A. Pide que te agreguen al grupo "${p.grupo}" en Trimble Connect.`, 403);
-      }
-    }
-
-    return json(await fn({ token, host, projectId, yo }, cuerpo));
-  } catch (e) {
-    if (e instanceof ErrorCliente) return json({ error: e.message }, e.status);
-    console.error(e);
-    return json({ error: "Error interno del servidor" }, 500);
-  }
+servir({
+  acciones: ACCIONES,
+  // Pueden modificar L.A. los administradores del proyecto y los miembros del grupo de Trimble Connect
+  // "L.A. Editores" (página Team). Si el grupo no existe en un proyecto, cualquier miembro puede modificar.
+  // El nombre se puede cambiar con el secreto GRUPO_LA.
+  edicion: {
+    grupo: Deno.env.get("GRUPO_LA") ?? "L.A. Editores",
+    acciones: ["guardar_estado", "vincular_modelo", "importar", "vincular_objeto", "guardar_chequeo"],
+    modulo: "L.A.",
+  },
 });
