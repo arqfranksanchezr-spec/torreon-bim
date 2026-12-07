@@ -2,43 +2,12 @@
 // Cada petición se valida contra Trimble Connect con el token del usuario:
 // si Trimble no reconoce al usuario como miembro del proyecto, no se hace nada.
 
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { type Accion, type Ctx, db, ErrorCliente, servir, tc, type Usuario } from "../_shared/comun.ts";
 
-const db = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-);
 const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY") ?? "";
 const MAIL_FROM = Deno.env.get("MAIL_FROM") ?? "Flujos Torreón <onboarding@resend.dev>";
 
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-};
-const HOST_VALIDO = /^https:\/\/app\d*\.connect\.trimble\.com\/tc\/api\/2\.0$/;
-
-type Usuario = { email: string; nombre: string };
 type Paso = { nombre: string; responsable_email: string; responsable_nombre?: string };
-type Ctx = { token: string; host: string; projectId: string; yo: Usuario };
-
-class ErrorCliente extends Error {
-  constructor(msg: string, public status = 400) { super(msg); }
-}
-
-function json(cuerpo: unknown, status = 200) {
-  return new Response(JSON.stringify(cuerpo), {
-    status,
-    headers: { ...CORS, "Content-Type": "application/json" },
-  });
-}
-
-async function tc(c: Pick<Ctx, "token" | "host">, ruta: string) {
-  const r = await fetch(`${c.host}${ruta}`, { headers: { Authorization: `Bearer ${c.token}` } });
-  if (r.status === 401) throw new ErrorCliente("La sesión de Trimble venció. Recarga la extensión.", 401);
-  if (!r.ok) throw new ErrorCliente(`Trimble respondió ${r.status} en ${ruta}`, 502);
-  return r.json();
-}
 
 const igual = (a?: string, b?: string) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 const ahora = () => new Date().toISOString();
@@ -256,37 +225,8 @@ async function cambiarEstado(c: Ctx, b: { flujoId: string; activo: boolean }) {
 
 // ---------------------------------------------------------------- entrada
 
-const ACCIONES: Record<string, (c: Ctx, b: any) => Promise<unknown>> = {
+const ACCIONES: Record<string, Accion> = {
   resumen, detalle, crear, decidir, revisar_versiones: revisarVersiones, cambiar_estado: cambiarEstado,
 };
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  if (req.method !== "POST") return json({ error: "Método no permitido" }, 405);
-
-  try {
-    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const cuerpo = await req.json();
-    const { accion, projectId, host } = cuerpo ?? {};
-
-    if (!token) throw new ErrorCliente("Falta el token de Trimble", 401);
-    if (!projectId || typeof projectId !== "string") throw new ErrorCliente("Falta el proyecto");
-    if (!HOST_VALIDO.test(host ?? "")) throw new ErrorCliente("Región de Trimble no válida");
-    const fn = ACCIONES[accion];
-    if (!fn) throw new ErrorCliente(`Acción desconocida: ${accion}`);
-
-    // Validación: el token es de un usuario real y ese usuario pertenece al proyecto.
-    const base = { token, host };
-    const [me] = await Promise.all([tc(base, "/users/me"), tc(base, `/projects/${projectId}`)]);
-    const yo: Usuario = {
-      email: me.email,
-      nombre: `${me.firstName ?? ""} ${me.lastName ?? ""}`.trim() || me.email,
-    };
-
-    return json(await fn({ token, host, projectId, yo }, cuerpo));
-  } catch (e) {
-    if (e instanceof ErrorCliente) return json({ error: e.message }, e.status);
-    console.error(e);
-    return json({ error: "Error interno del servidor" }, 500);
-  }
-});
+servir({ acciones: ACCIONES });
