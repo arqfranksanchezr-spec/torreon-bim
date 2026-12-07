@@ -5,20 +5,9 @@
 // Igual que las demás funciones, valida cada petición contra Trimble con el token del usuario, y los
 // permisos salen de los grupos de la página Team de cada proyecto.
 
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { type Accion, carpetaRaiz, type Ctx, db, ErrorCliente, lista, normalizar, servir, subirArchivo, tc } from "../_shared/comun.ts";
 import { PDFDocument, PDFFont, PDFPage, rgb, StandardFonts } from "npm:pdf-lib@1.17.1";
 
-const db = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-);
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-};
-const HOST_VALIDO = /^https:\/\/app\d*\.connect\.trimble\.com\/tc\/api\/2\.0$/;
 const CARPETA_ACTAS = Deno.env.get("CARPETA_LIBERACIONES") ?? "Control de Obra - Liberaciones";
 const GRUPO_RESIDENTES = Deno.env.get("GRUPO_OBRA") ?? "Control de Obra";
 const MAX_FIRMA_KB = 300;
@@ -43,30 +32,7 @@ export const ESPECIALIDADES: { nombre: string; grupo: string; listas: string[] }
 ];
 const especialidadDe = (lista: string | null) => ESPECIALIDADES.find((e) => lista && e.listas.includes(lista));
 
-type Usuario = { email: string; nombre: string; id?: string };
-type Ctx = { token: string; host: string; projectId: string; yo: Usuario };
-
-class ErrorCliente extends Error {
-  constructor(msg: string, public status = 400) { super(msg); }
-}
-const json = (cuerpo: unknown, status = 200) =>
-  new Response(JSON.stringify(cuerpo), { status, headers: { ...CORS, "Content-Type": "application/json" } });
-
-async function tc(c: Pick<Ctx, "token" | "host">, ruta: string, init: RequestInit = {}) {
-  const r = await fetch(`${c.host}${ruta}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${c.token}`, ...(init.headers ?? {}) },
-  });
-  if (r.status === 401) throw new ErrorCliente("La sesión de Trimble venció. Recarga la extensión.", 401);
-  if (!r.ok) throw new ErrorCliente(`Trimble respondió ${r.status} en ${ruta}`, 502);
-  const texto = await r.text();
-  return texto ? JSON.parse(texto) : {};
-}
-
 // ---------------------------------------------------------------- permisos desde Trimble Connect
-const normalizar = (t: unknown) =>
-  String(t ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
-const lista = (r: any): any[] => (Array.isArray(r) ? r : r?.items ?? r?.data ?? []);
 
 type Capacidades = { admin: boolean; residente: boolean; supervisa: string[]; gruposFaltantes: string[] };
 
@@ -453,47 +419,10 @@ async function generarPdf(c: Ctx, actaId: string) {
   return { file_id: fileId, nombre };
 }
 
-async function carpetaActas(c: Ctx): Promise<string> {
-  const { rootId } = await tc(c, `/projects/${c.projectId}`);
-  const items: { id: string; name: string; type: string }[] = await tc(c, `/folders/${rootId}/items`);
-  const existente = items.find((i) => i.type === "FOLDER" && i.name === CARPETA_ACTAS);
-  if (existente) return existente.id;
-  const nueva = await tc(c, `/folders`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: CARPETA_ACTAS, parentId: rootId }),
-  });
-  return nueva.id;
-}
-
-async function subirArchivo(c: Ctx, carpetaId: string, nombre: string, bytes: Uint8Array, tipo: string) {
-  try {
-    const form = new FormData();
-    form.append("file", new Blob([bytes as BlobPart], { type: tipo }), nombre);
-    const r = await tc(c, `/files?parentId=${encodeURIComponent(carpetaId)}`, { method: "POST", body: form });
-    const archivo = Array.isArray(r) ? r[0] : r;
-    if (archivo?.id) return archivo.id as string;
-  } catch (e) {
-    if (e instanceof ErrorCliente && e.status === 401) throw e;
-  }
-  const inicio = await tc(c, `/files/fs/initiate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: nombre, parentId: carpetaId, parentType: "FOLDER" }),
-  });
-  const put = await fetch(inicio.uploadURL ?? inicio.uploadUrl, { method: "PUT", body: bytes as unknown as BodyInit });
-  if (!put.ok) throw new Error(`La carga de ${nombre} falló (${put.status})`);
-  const fin = await tc(c, `/files/fs/commit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uploadId: inicio.uploadId }),
-  });
-  return fin.id as string;
-}
+const carpetaActas = (c: Ctx) => carpetaRaiz(c, CARPETA_ACTAS);
 
 // ---------------------------------------------------------------- servidor
-// deno-lint-ignore no-explicit-any
-const ACCIONES: Record<string, (c: Ctx, b: any) => Promise<unknown>> = {
+const ACCIONES: Record<string, Accion> = {
   resumen,
   solicitar,
   aprobar,
@@ -501,26 +430,4 @@ const ACCIONES: Record<string, (c: Ctx, b: any) => Promise<unknown>> = {
   generar_pdf: regenerarPdf,
 };
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  if (req.method !== "POST") return json({ error: "Método no permitido" }, 405);
-  try {
-    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const cuerpo = await req.json();
-    const { accion, projectId, host } = cuerpo ?? {};
-    if (!token) throw new ErrorCliente("Falta el token de Trimble", 401);
-    if (!projectId || typeof projectId !== "string") throw new ErrorCliente("Falta el proyecto");
-    if (!HOST_VALIDO.test(host ?? "")) throw new ErrorCliente("Región de Trimble no válida");
-    const fn = ACCIONES[accion];
-    if (!fn) throw new ErrorCliente(`Acción desconocida: ${accion}`);
-
-    const base = { token, host };
-    const [me] = await Promise.all([tc(base, "/users/me"), tc(base, `/projects/${projectId}`)]);
-    const yo: Usuario = { email: me.email, id: me.id, nombre: `${me.firstName ?? ""} ${me.lastName ?? ""}`.trim() || me.email };
-    return json(await fn({ token, host, projectId, yo }, cuerpo));
-  } catch (e) {
-    if (e instanceof ErrorCliente) return json({ error: e.message }, e.status);
-    console.error(e);
-    return json({ error: "Error interno del servidor" }, 500);
-  }
-});
+servir({ acciones: ACCIONES });
